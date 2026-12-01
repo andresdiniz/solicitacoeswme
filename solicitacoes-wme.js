@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Formulário de solicitações BR
 // @namespace    https://github.com/andresdiniz/ToolboxWaze
-// @version      4.2.5.25
+// @version      4.2.5.26
 // @description  Solicitações ao ToolboxWaze direto do WME: conexão por e-mail, contexto SDK, formulários da API, anexos, rascunhos, histórico com links, verificação de duplicatas, acompanhamento e notificações de alterações.
 // @author       Andres Diniz
 // @homepageURL  https://github.com/andresdiniz/ToolboxWaze
@@ -17,6 +17,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_listValues
 // @grant        GM_addValueChangeListener
 // @grant        GM_xmlhttpRequest
 // @require      https://update.greasyfork.org/scripts/602363/1986340/WME%20Alert%20System.js
@@ -25,16 +26,19 @@
 // @run-at       document-idle
 // ==/UserScript==
 
-/* global unsafeWindow, GM_getValue, GM_setValue, GM_deleteValue, GM_addValueChangeListener, GM_xmlhttpRequest, WmeAlertSystem */
+/* global unsafeWindow, GM_getValue, GM_setValue, GM_deleteValue, GM_listValues, GM_addValueChangeListener, GM_xmlhttpRequest, WmeAlertSystem */
 (async function () {
   'use strict';
 
   if (window.top !== window.self) return;
 
-  const VERSION = '4.2.5.25';
+  const VERSION = '4.2.5.26';
   const BASE = 'https://wazetoolbox.acheireviews.com.br';
   const API = BASE + '/api/wme';
   const PREFIX = '[Comunidade BR]';
+
+  // Coloque true para ver no console cada requisição HTTP (útil só para depuração).
+  const DEBUG_HTTP = false;
 
   // Telemetria opcional. Preencha estas constantes para ativar o GA4.
   // Sem elas, apenas o monitoramento próprio permanece disponível.
@@ -48,13 +52,25 @@
   const GA_SESSION_ID = Math.floor(Date.now() / 1000);
   const TELEMETRY_FLUSH_MS = 30000;
   const TELEMETRY_MAX_QUEUE = 50;
+  // A localização só é relida do SDK no máximo a cada esta janela (e ao abrir o formulário).
+  const GEO_REFRESH_MIN_MS = 30000;
 
   // Verificação de alterações em segundo plano (não depende do modal estar aberto).
   const ALERT_POLL_VISIBLE_MS = 60000;
   const ALERT_POLL_HIDDEN_MS = 180000;
+  // Em falhas de rede o intervalo dobra a cada falha, até este teto.
+  const ALERT_POLL_MAX_MS = 600000;
   // Reconexão automática: espera inicial e teto do backoff.
   const AUTO_RETRY_BASE_MS = 5000;
   const AUTO_RETRY_MAX_MS = 300000;
+
+  // Atraso (debounce) das buscas de texto e cache da verificação de duplicatas.
+  const SEARCH_DEBOUNCE_MS = 300;
+  const DUPLICATE_CACHE_MS = 60000;
+
+  // Armazenamento persistente enxuto.
+  const DRAFT_TTL_MS = 7 * 86400000;
+  const SEEN_MAX = 300;
 
   const PAGE = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
 
@@ -64,7 +80,14 @@
   const store = {
     get: async (key, fallback = null) => await GM_getValue(key, fallback),
     set: async (key, value) => await GM_setValue(key, value),
-    del: async (key) => await GM_deleteValue(key)
+    del: async (key) => await GM_deleteValue(key),
+    keys: async () => {
+      if (typeof GM_listValues !== 'function') return [];
+
+      const list = await GM_listValues();
+
+      return Array.isArray(list) ? list : [];
+    }
   };
 
   const telemetryAllowed = () => analyticsEnabled && (gaClientId || MONITORING_ENDPOINT);
@@ -88,6 +111,7 @@
   // ===== Localização para o GA4: cidade da área em edição =====
   // Fonte: modelo de dados do WME. Se há um segmento selecionado, vale o endereço dele; senão, a cidade
   // predominante dos dados carregados no mapa. É a área que a pessoa edita, não o endereço dela.
+  // A leitura é sob demanda: ao abrir o formulário e, com intervalo mínimo, antes de enviar eventos.
   const BR_UF = {
     acre: 'AC', alagoas: 'AL', amapa: 'AP', amazonas: 'AM', bahia: 'BA', ceara: 'CE', 'distrito federal': 'DF',
     'espirito santo': 'ES', goias: 'GO', maranhao: 'MA', 'mato grosso': 'MT', 'mato grosso do sul': 'MS',
@@ -141,8 +165,11 @@
     }
   }
 
-  function refreshGeo() {
-    if (!GA_SEND_LOCATION) return;
+  function refreshGeo(force = false) {
+    if (!GA_SEND_LOCATION || !sdk) return;
+    if (!force && Date.now() - geoStamp < GEO_REFRESH_MIN_MS) return;
+
+    geoStamp = Date.now();
 
     const location = readLocation();
 
@@ -188,6 +215,14 @@
       occurredAt: new Date().toISOString()
     });
 
+    // Fila com teto: se a aba ficar muito tempo oculta, descarta os eventos mais antigos.
+    const cap = TELEMETRY_MAX_QUEUE * 2;
+
+    if (telemetryQueue.length > cap) telemetryQueue.splice(0, telemetryQueue.length - cap);
+
+    // Aba oculta: não dispara timers nem rede; o envio acontece ao voltar ao foco.
+    if (document.hidden) return;
+
     if (telemetryQueue.length >= 10) {
       flushTelemetry();
       return;
@@ -205,7 +240,7 @@
   }
 
   function scheduleTelemetryFlush() {
-    if (telemetryTimer) return;
+    if (telemetryTimer || document.hidden) return;
 
     telemetryTimer = setTimeout(() => {
       telemetryTimer = null;
@@ -222,6 +257,9 @@
     const events = telemetryQueue.splice(0, TELEMETRY_MAX_QUEUE);
 
     refreshGeo();
+
+    // Sobrou fila (mais de um lote): agenda o próximo lote.
+    if (telemetryQueue.length) scheduleTelemetryFlush();
 
     if (analyticsEnabled && gaClientId && GA_MEASUREMENT_ID && GA_API_SECRET) {
       const payload = {
@@ -305,6 +343,12 @@
     changelog: {
       mode: 'bell',
       loader: async () => [{
+        version: '4.2.5.26',
+        date: '2026-12-01',
+        changes: {
+          'pt-BR': '<p>Mais leve no WME: imagens e listas são liberadas da memória ao fechar a janela, buscas esperam você parar de digitar, a localização só é lida ao abrir o formulário, abas ocultas não consomem rede nem interface, falhas de conexão usam espera crescente e rascunhos antigos são limpos do armazenamento.</p>'
+        }
+      }, {
         version: '4.2.5.25',
         date: '2026-11-27',
         changes: {
@@ -387,6 +431,9 @@
   let telemetryQueue = [];
   let telemetryTimer = null;
   let geoCache = null;
+  let geoStamp = 0;
+  // Atualizações de interface adiadas enquanto a aba está oculta.
+  let uiDirty = false;
 
   const randomToken = () => {
     const bytes = new Uint8Array(32);
@@ -408,6 +455,8 @@
   let mineFilter = 'all';
   let mineQuery = '';
   let mineUi = null;
+  let mineSeq = 0;
+  let mineSearchTimer = null;
   let templates = {};
   let pendingTemplate = null;
   let unread = {};
@@ -424,6 +473,7 @@
   let tratarUrls = [];
   let autoTimer = null;
   let autoAttempts = 0;
+  const duplicateCache = new Map();
 
   const restoredPending = await store.get('tw3_pending', null);
   unresolved = restoredPending;
@@ -1139,7 +1189,8 @@
 
     return new Promise((resolve, reject) => {
       const start = performance.now();
-      log('HTTP', method, path);
+
+      if (DEBUG_HTTP) log('HTTP', method, path);
 
       const multipart = body instanceof FormData;
 
@@ -1157,38 +1208,33 @@
         onload: (response) => {
           if (response.status >= 400) {
             const hideToken = value => {
-                let text = String(value ?? '');
-        
-                if (credential) {
-                    text = text.split(credential).join('[TOKEN REMOVIDO]');
-                }
-        
-                return text;
+              let text = String(value ?? '');
+
+              if (credential) {
+                text = text.split(credential).join('[TOKEN REMOVIDO]');
+              }
+
+              return text;
             };
-        
+
             const contentType = (
-                /content-type:\s*([^\r\n]+)/i.exec(
-                    response.responseHeaders || ''
-                ) || []
+              /content-type:\s*([^\r\n]+)/i.exec(response.responseHeaders || '') || []
             )[1] || '(não informado)';
-        
+
             console.group('[ToolboxWaze DIAGNOSTICO-V1] HTTP ' + response.status);
-        
+
             console.error('Método:', method);
             console.error('URL enviada:', hideToken(API + path));
             console.error('URL final:', hideToken(response.finalUrl || API + path));
             console.error('Content-Type:', contentType);
-        
-            console.error(
-                'Resposta do servidor:',
-                hideToken(response.responseText).slice(0, 8000)
-            );
-        
+            console.error('Resposta do servidor:', hideToken(response.responseText).slice(0, 8000));
+
             console.groupEnd();
-        }
+          }
+
           const duration = Math.round(performance.now() - start);
 
-          log('HTTP', response.status, path, duration + 'ms');
+          if (DEBUG_HTTP) log('HTTP', response.status, path, duration + 'ms');
 
           if (shouldTrackApiTiming(path)) {
             trackTiming('api_request', duration, {
@@ -1494,6 +1540,7 @@
     });
   }
 
+  // Libera as URLs de pré-visualização (blobs de imagem) da memória.
   function revokePreviews() {
     for (const url of previews) URL.revokeObjectURL(url);
     previews.clear();
@@ -1846,27 +1893,48 @@
     return 'tw3_draft_' + String(identity.id) + '_' + definition.slug;
   }
 
+  // Rascunho vazio não ocupa espaço: em vez de gravar um estado sem conteúdo, apaga a chave.
+  function hasDraftContent(data) {
+    return Object.values(data || {}).some(value => value !== '' && value != null && value !== false);
+  }
+
   function scheduleSave() {
     if (restoring || !identity || !definition) return;
 
     clearTimeout(saveTimer);
 
     const key = 'tw3_draft_' + String(identity.id) + '_' + definition.slug;
-    const snapshot = {
-      answers: structuredClone(answers),
-      context,
-      updatedAt: Date.now()
-    };
+    const keep = hasDraftContent(answers);
+    const snapshot = keep
+      ? { answers: structuredClone(answers), context, updatedAt: Date.now() }
+      : null;
 
     saveTimer = setTimeout(() => {
-      store.set(key, snapshot)
+      (keep ? store.set(key, snapshot) : store.del(key))
         .then(() => {
-          draftNote.textContent = 'Rascunho salvo · ' + new Date().toLocaleTimeString();
+          draftNote.textContent = keep
+            ? 'Rascunho salvo · ' + new Date().toLocaleTimeString()
+            : 'Rascunho local por formulário';
         })
         .catch(() => {
           draftNote.textContent = 'Falha ao salvar rascunho';
         });
     }, 350);
+  }
+
+  // Remove do armazenamento persistente rascunhos vencidos e o excesso do mapa de "já notificados".
+  async function purgeStaleStorage() {
+    const now = Date.now();
+
+    for (const key of await store.keys()) {
+      if (typeof key !== 'string' || !key.startsWith('tw3_draft_')) continue;
+
+      const saved = await store.get(key, null);
+
+      if (!saved || !Number.isFinite(saved.updatedAt) || now - saved.updatedAt >= DRAFT_TTL_MS) {
+        await store.del(key);
+      }
+    }
   }
 
   async function choose(slug) {
@@ -1905,12 +1973,15 @@
 
       const saved = await store.get(await draftKey());
 
-      if (saved && Date.now() - saved.updatedAt < 7 * 86400000) {
+      if (saved && Date.now() - saved.updatedAt < DRAFT_TTL_MS) {
         answers = saved.answers || {};
 
         if (saved.context) {
           context = saved.context;
         }
+      } else if (saved) {
+        // Rascunho vencido: apaga em vez de deixar ocupando o armazenamento.
+        store.del(await draftKey()).catch(() => {});
       }
 
       if (pendingTemplate && pendingTemplate.slug === slug) {
@@ -2027,8 +2098,6 @@
     retryButton.hidden = state !== 'erro';
     disconnectButton.hidden = !token;
 
-
-
     if (state === 'registro' && !overlay.hidden) {
       setTimeout(() => (mailInput.value ? consentBox : mailInput).focus(), 0);
     }
@@ -2069,6 +2138,7 @@
     forms = [];
     answers = {};
     files = {};
+    duplicateCache.clear();
 
     revokePreviews();
     fieldArea.replaceChildren();
@@ -2101,15 +2171,19 @@
   // ===== Verificação de alterações em segundo plano =====
   // Roda enquanto a conta estiver ativa, com o modal aberto ou fechado. Com várias abas do WME
   // abertas, só a aba "líder" consulta o servidor (Web Locks); se ela fechar, outra assume.
-  // Em aba oculta o intervalo aumenta (o navegador já limita os timers).
+  // Em aba oculta o intervalo aumenta e a interface não é redesenhada (fica adiada até a aba voltar).
+  // Em falhas de rede o intervalo dobra a cada falha, até ALERT_POLL_MAX_MS.
   let alertPollTimer = null;
   let alertPollRunning = false;
   let alertLeaderRelease = null;
   let alertLeaderAbort = null;
+  let alertFailures = 0;
   let lastSeen = await store.get('tw_alerts_last_seen', null);
 
   function alertPollInterval() {
-    return document.hidden ? ALERT_POLL_HIDDEN_MS : ALERT_POLL_VISIBLE_MS;
+    const base = document.hidden ? ALERT_POLL_HIDDEN_MS : ALERT_POLL_VISIBLE_MS;
+
+    return Math.min(ALERT_POLL_MAX_MS, base * 2 ** Math.min(alertFailures, 4));
   }
 
   function scheduleAlertPoll(delay) {
@@ -2124,7 +2198,9 @@
       }
 
       await checkAlerts();
-      refreshTratarResumo().catch(() => {});
+
+      // O resumo da Tratativa só alimenta o selo da aba: não vale a rede com a aba oculta.
+      if (!document.hidden) refreshTratarResumo().catch(() => {});
 
       if (alertPollRunning && conn === 'ativo') scheduleAlertPoll(alertPollInterval());
       else stopAlertPoll();
@@ -2178,6 +2254,19 @@
     release?.();
   }
 
+  // Mantém só os registros mais recentes do mapa "solicitação -> última versão notificada".
+  function pruneSeen(seen) {
+    const ids = Object.keys(seen);
+
+    if (ids.length <= SEEN_MAX) return false;
+
+    ids.sort((a, b) => (Date.parse(seen[b]) || 0) - (Date.parse(seen[a]) || 0));
+
+    for (const old of ids.slice(SEEN_MAX)) delete seen[old];
+
+    return true;
+  }
+
   let alertsLoading = false;
   async function checkAlerts() {
     if (alertsLoading || conn !== 'ativo' || !identity) return;
@@ -2189,6 +2278,10 @@
       const cursorKey = 'tw_alerts_cursor_v1_' + accountId;
       const cursor = await store.get(cursorKey, null);
       const data = await api('GET', '/solicitacoes/alteracoes' + (cursor ? '?since=' + encodeURIComponent(cursor) : ''));
+
+      // A consulta respondeu: zera o backoff de falhas.
+      alertFailures = 0;
+
       if (!identity || String(identity.id) !== accountId || credential !== token) return;
       const seen = await store.get(key, {});
 
@@ -2199,6 +2292,7 @@
           if (item.id != null && item.atualizadoEm) seen[String(item.id)] = item.atualizadoEm;
         }
 
+        pruneSeen(seen);
         await store.set(key, seen);
 
         if (data.servidorEm) {
@@ -2211,34 +2305,52 @@
 
       await ensureUnread();
       let unreadChanged = false;
-      for (const item of (data.alteracoes || [])) {
-        const version = item.atualizadoEm;
-        if (item.id == null || !version) continue;
-        const id = String(item.id);
-        const stamp = Date.parse(version);
-        const previous = seen[id];
-        if (previous && (previous === version || (Number.isFinite(stamp) && stamp <= Date.parse(previous)))) continue;
-        seen[id] = version;
-        await store.set(key, seen);
-        await alerts.notification.add({
-          id: 'solicitacao-' + item.id + '-' + version,
-          title: 'Solicitação atualizada',
-          message: item.resumo || ('#' + item.id + ' — ' + (item.statusLabel || item.status || 'atualizada')),
-          buttonText: 'Abrir', action: 'abrir-solicitacao',
-          data: { id: item.id, url: requestUrl(item) }
-        });
-        // Só considera "já visto" se a pessoa está de fato olhando o detalhe agora.
-        const viewing = modalOpen && !document.hidden && !detailCard.hidden && String(openDetailId) === id;
-        if (unreadAccount === accountId && !viewing) {
-          unread[id] = version;
-          unreadChanged = true;
+      let seenChanged = false;
+
+      try {
+        for (const item of (data.alteracoes || [])) {
+          const version = item.atualizadoEm;
+          if (item.id == null || !version) continue;
+          const id = String(item.id);
+          const stamp = Date.parse(version);
+          const previous = seen[id];
+          if (previous && (previous === version || (Number.isFinite(stamp) && stamp <= Date.parse(previous)))) continue;
+          seen[id] = version;
+          seenChanged = true;
+          await alerts.notification.add({
+            id: 'solicitacao-' + item.id + '-' + version,
+            title: 'Solicitação atualizada',
+            message: item.resumo || ('#' + item.id + ' — ' + (item.statusLabel || item.status || 'atualizada')),
+            buttonText: 'Abrir', action: 'abrir-solicitacao',
+            data: { id: item.id, url: requestUrl(item) }
+          });
+          // Só considera "já visto" se a pessoa está de fato olhando o detalhe agora.
+          const viewing = modalOpen && !document.hidden && !detailCard.hidden && String(openDetailId) === id;
+          if (unreadAccount === accountId && !viewing) {
+            unread[id] = version;
+            unreadChanged = true;
+          }
+        }
+      } finally {
+        // Uma única gravação por ciclo (antes era uma por item).
+        if (seenChanged) {
+          pruneSeen(seen);
+          await store.set(key, seen);
         }
       }
+
       if (unreadChanged && unreadAccount === accountId) {
         await store.set(unreadKeyFor(accountId), unread);
-        updateTabBadge();
-        markUnreadRows();
+
+        // Aba oculta: adia o redesenho; a interface é atualizada quando a aba voltar ao foco.
+        if (document.hidden) {
+          uiDirty = true;
+        } else {
+          updateTabBadge();
+          markUnreadRows();
+        }
       }
+
       if (data.servidorEm) {
         lastSeen = data.servidorEm;
         await store.set(cursorKey, lastSeen);
@@ -2249,8 +2361,9 @@
       else await run();
     } catch (error) {
       warn('Alertas:', error.message);
-      // Falha de rede é transitória e o próximo ciclo tenta de novo; só credencial inválida reconecta.
-      authLost(error, true);
+      // Falha de rede é transitória: o próximo ciclo tenta de novo, com espera maior a cada falha.
+      // Só credencial inválida reconecta.
+      if (!authLost(error, true)) alertFailures = Math.min(alertFailures + 1, 8);
     }
     finally { alertsLoading = false; }
   }
@@ -2281,6 +2394,7 @@
     definition = null;
     answers = {};
     files = {};
+    revokePreviews();
     fieldArea.replaceChildren();
 
     identity = data.usuario;
@@ -2309,6 +2423,7 @@
 
     setConn('ativo');
     ensureUnread().catch(() => {});
+    purgeStaleStorage().catch(error => warn('Limpeza do armazenamento:', error.message));
     settings.hidden = true;
     syncSteps();
 
@@ -2367,11 +2482,13 @@
   // ===== Conexão automática =====
   // Se este navegador já foi conectado antes (há token guardado), reconecta em segundo plano
   // assim que o script carrega, sem esperar a pessoa abrir o modal. Falhas transitórias
-  // (rede, servidor fora) são repetidas com espera crescente até conectar.
+  // (rede, servidor fora) são repetidas com espera exponencial (com variação aleatória) até
+  // AUTO_RETRY_MAX_MS. Com a aba oculta nenhuma tentativa é feita: ao voltar ao foco, retoma.
   function scheduleAutoConnect() {
     clearTimeout(autoTimer);
 
-    const delay = Math.min(AUTO_RETRY_MAX_MS, AUTO_RETRY_BASE_MS * 2 ** Math.min(autoAttempts, 6));
+    const base = Math.min(AUTO_RETRY_MAX_MS, AUTO_RETRY_BASE_MS * 2 ** Math.min(autoAttempts, 6));
+    const delay = Math.round(base * (0.85 + Math.random() * 0.3));
 
     autoAttempts++;
     autoTimer = setTimeout(() => { autoConnect(); }, delay);
@@ -2383,6 +2500,9 @@
 
     if (!token) return;
     if (conn === 'ativo' && !force) return;
+
+    // Aba oculta: não gasta rede nem CPU; o handler de visibilidade chama de novo ao voltar.
+    if (document.hidden && !force) return;
 
     if (busy) {
       scheduleAutoConnect();
@@ -2722,7 +2842,7 @@
     const draft = await store.get('tw3_draft_' + String(identity.id) + '_' + tpl.slug);
     const hasDraft = Boolean(
       draft &&
-      Date.now() - draft.updatedAt < 7 * 86400000 &&
+      Date.now() - draft.updatedAt < DRAFT_TTL_MS &&
       Object.keys(draft.answers || {}).length
     );
 
@@ -2803,6 +2923,10 @@
             return new File([blob], base + '.' + PASTE_EXT[type], { type });
           }
         }
+
+        // Libera o bitmap do canvas intermediário antes da próxima escala.
+        canvas.width = 0;
+        canvas.height = 0;
       }
     } finally {
       bitmap.close?.();
@@ -2934,6 +3058,7 @@
     return conn === 'ativo' && Boolean(identity) && capabilities.tratar === true;
   }
 
+  // Libera os blobs dos anexos da Tratativa (imagens carregadas via GM_xmlhttpRequest).
   function clearTratarUrls() {
     for (const url of tratarUrls) URL.revokeObjectURL(url);
     tratarUrls = [];
@@ -3005,8 +3130,10 @@
       if (!canTratar()) return;
 
       tratarResumo = data;
+
+      // O selo da aba é leve; os chips só existem com o modal aberto.
       renderTratarBadge();
-      updateTratarChips();
+      if (modalOpen) updateTratarChips();
     } catch (error) {
       handleTratarError(error, true);
     }
@@ -3059,6 +3186,7 @@
     search.setAttribute('aria-label', 'Buscar solicitações para tratar');
     search.value = tratar.q;
 
+    // Debounce: só consulta o servidor depois que a pessoa para de digitar.
     let timer = null;
 
     search.oninput = () => {
@@ -3066,7 +3194,7 @@
       timer = setTimeout(() => {
         tratar.q = search.value;
         fetchTratar(false);
-      }, 350);
+      }, SEARCH_DEBOUNCE_MS);
     };
 
     const chips = el('div', null, tools, 'mine-chips');
@@ -3403,6 +3531,7 @@
 
         apiBlob('/solicitacoes/' + encodeURIComponent(String(data.id)) + '/anexos/' + anexo.nome)
           .then(blob => {
+            // Detalhe fechado ou trocado durante o download: não cria URL que ninguém vai liberar.
             if (String(tratarDetailId) !== String(data.id)) return;
 
             const typed = blob.type ? blob : blob.slice(0, blob.size, anexo.mime || 'image/png');
@@ -3589,6 +3718,7 @@
     detailCard.hidden = true;
     mineCard.hidden = false;
     detailTitle.textContent = 'Minhas solicitações';
+    detailBody.replaceChildren();
     renderMine();
   }
 
@@ -3602,48 +3732,53 @@
     detailBody.replaceChildren(el('p', 'Carregando detalhes…', null, 'muted'));
 
     try {
-        const data = await api(
-          'GET',
-          '/solicitacoes/' + encodeURIComponent(id) + '/status'
-        );
+      const data = await api(
+        'GET',
+        '/solicitacoes/' + encodeURIComponent(id) + '/status'
+      );
 
-        detailBody.replaceChildren();
+      // Modal fechado ou outro detalhe aberto durante o carregamento: descarta o resultado.
+      if (!modalOpen || String(openDetailId) !== String(id)) return;
 
-        el(
-            'p',
-            (data.statusLabel || data.status || '—') + ' · ' +
-            new Date(data.criadaEm).toLocaleString(),
-            detailBody,
-            'muted'
-        );
+      detailBody.replaceChildren();
 
-        const url = requestUrl(data);
+      el(
+        'p',
+        (data.statusLabel || data.status || '—') + ' · ' +
+        new Date(data.criadaEm).toLocaleString(),
+        detailBody,
+        'muted'
+      );
 
-        if (url) {
-            const link = el('a', 'Abrir no ToolboxWaze ↗', detailBody, 'tw-detail-link');
-            link.href = url;
-            link.target = '_blank';
-            link.rel = 'noopener noreferrer';
+      const url = requestUrl(data);
+
+      if (url) {
+        const link = el('a', 'Abrir no ToolboxWaze ↗', detailBody, 'tw-detail-link');
+        link.href = url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+      }
+
+      el('h3', 'Comentários públicos', detailBody);
+
+      if (!data.comentarios?.length) {
+        el('p', 'Sem comentários públicos ainda.', detailBody, 'muted');
+      } else {
+        for (const comment of data.comentarios) {
+          const item = el('article', null, detailBody, 'tw-comment');
+
+          el('strong', comment.autor || 'Autor', item);
+          el('small', ' · ' + new Date(comment.criadoEm).toLocaleString(), item);
+          el('p', comment.texto, item);
         }
-
-        el('h3', 'Comentários públicos', detailBody);
-
-        if (!data.comentarios?.length) {
-            el('p', 'Sem comentários públicos ainda.', detailBody, 'muted');
-        } else {
-            for (const comment of data.comentarios) {
-                const item = el('article', null, detailBody, 'tw-comment');
-
-                el('strong', comment.autor || 'Autor', item);
-                el('small', ' · ' + new Date(comment.criadoEm).toLocaleString(), item);
-                el('p', comment.texto, item);
-            }
-        }
+      }
     } catch (error) {
-        detailBody.replaceChildren(el('p', error.message, null, 'error-text'));
-        authLost(error);
+      if (!modalOpen || String(openDetailId) !== String(id)) return;
+
+      detailBody.replaceChildren(el('p', error.message, null, 'error-text'));
+      authLost(error);
     }
-}
+  }
 
   const MINE_FILTERS = [
     ['all', 'Todas'],
@@ -3725,9 +3860,15 @@
     search.placeholder = 'Buscar por número, tipo ou status…';
     search.setAttribute('aria-label', 'Buscar nas minhas solicitações');
     search.value = mineQuery;
+
+    // Debounce: refaz o filtro e reconstrói a tabela só depois que a pessoa para de digitar.
     search.oninput = () => {
       mineQuery = search.value;
-      drawMine();
+      clearTimeout(mineSearchTimer);
+      mineSearchTimer = setTimeout(() => {
+        mineSearchTimer = null;
+        drawMine();
+      }, SEARCH_DEBOUNCE_MS);
     };
 
     const chips = el('div', null, tools, 'mine-chips');
@@ -3838,12 +3979,17 @@
   }
 
   async function renderMine() {
+    const seq = ++mineSeq;
+
     mineList.replaceChildren(el('p', 'Carregando…', null, 'muted'));
 
     try {
       await ensureUnread();
 
       const [data] = await Promise.all([api('GET', '/solicitacoes'), loadTemplates()]);
+
+      // Modal fechado (ou nova chamada em curso) durante o carregamento: descarta o resultado.
+      if (seq !== mineSeq || !modalOpen) return;
 
       mineItems = Array.isArray(data.solicitacoes) ? data.solicitacoes : [];
       mineList.replaceChildren();
@@ -3857,6 +4003,8 @@
       buildMineToolbar();
       drawMine();
     } catch (error) {
+      if (seq !== mineSeq || !modalOpen) return;
+
       mineUi = null;
       mineList.replaceChildren(el('p', error.message, null, 'error-text'));
       authLost(error);
@@ -3907,14 +4055,19 @@
       } catch {}
     }
 
+    // Rascunho persistido é apagado logo após a confirmação do envio.
     if (definition) {
       await store.del(await draftKey());
     }
 
     clearTimeout(saveTimer);
+    saveTimer = null;
     answers = {};
     files = {};
     dirty = false;
+    duplicateCache.clear();
+
+    // renderFields libera as pré-visualizações (revokePreviews) e descarta os anexos da memória.
     renderFields();
     draftNote.textContent = 'Enviado. Anexos e rascunho removidos.';
   }
@@ -3939,32 +4092,42 @@
     const segmentId = context?.objetos?.find(object => object.type === 'segment')?.id;
 
     if (segmentId) {
-      busy = true;
-      updateBusy();
-      notice('Verificando duplicatas…');
+      const duplicateKey = definition.slug + ':' + String(segmentId);
+      const cachedAt = duplicateCache.get(duplicateKey);
 
-      let duplicate = null;
+      // Já verificado há pouco e sem duplicata: não repete a consulta (ex.: reenvio após erro de validação).
+      if (!(cachedAt && Date.now() - cachedAt < DUPLICATE_CACHE_MS)) {
+        busy = true;
+        updateBusy();
+        notice('Verificando duplicatas…');
 
-      try {
-        duplicate = await api('POST', '/duplicatas', {
-          formulario: definition.slug,
-          segmentoId: String(segmentId)
-        });
-      } catch (error) {
-        notice('Não foi possível verificar duplicatas: ' + error.message, 'error');
+        let duplicate = null;
+
+        try {
+          duplicate = await api('POST', '/duplicatas', {
+            formulario: definition.slug,
+            segmentoId: String(segmentId)
+          });
+        } catch (error) {
+          notice('Não foi possível verificar duplicatas: ' + error.message, 'error');
+          busy = false;
+          updateBusy();
+          return;
+        }
+
         busy = false;
         updateBusy();
-        return;
-      }
 
-      busy = false;
-      updateBusy();
+        if (duplicate?.duplicada) {
+          const url = duplicate.solicitacao?.url ? requestUrl(duplicate.solicitacao) : null;
 
-      if (duplicate?.duplicada) {
-        const url = duplicate.solicitacao?.url ? requestUrl(duplicate.solicitacao) : null;
+          notice('Já existe uma solicitação recente para este segmento.' + (url ? ' Abra: ' + url : ''), 'error');
+          return;
+        }
 
-        notice('Já existe uma solicitação recente para este segmento.' + (url ? ' Abra: ' + url : ''), 'error');
-        return;
+        // Só resultados "sem duplicata" são guardados; limita o tamanho do cache.
+        if (duplicateCache.size >= 20) duplicateCache.clear();
+        duplicateCache.set(duplicateKey, Date.now());
       }
     }
 
@@ -3999,6 +4162,9 @@
       }
     }
 
+    // Avaliado antes de result() zerar os anexos.
+    const hadAttachments = Object.values(files).some(list => list.length);
+
     busy = true;
     unresolved = {
       key,
@@ -4021,11 +4187,13 @@
         warn('Modelo:', error.message);
       }
 
+      const formSlug = definition?.slug || '';
+
       await result(data);
 
       trackEvent('request_created', {
-        form_slug: definition?.slug || '',
-        has_attachments: Object.values(files).some(list => list.length),
+        form_slug: formSlug,
+        has_attachments: hadAttachments,
         duration_ms: Math.round(performance.now() - submissionStart)
       });
     } catch (error) {
@@ -4092,12 +4260,44 @@
     }
   }
 
+  // Ao fechar a janela: libera da memória tudo o que só serve para exibir telas
+  // (imagens, detalhes, listas filtradas). Ficam o essencial para o polling de notificações
+  // (contador de não lidas, cursor) e o rascunho ativo (respostas e anexos do formulário).
+  function releaseModalMemory() {
+    revokePreviews();
+    fieldArea.replaceChildren();
+
+    clearTimeout(mineSearchTimer);
+    mineSearchTimer = null;
+    mineSeq++;
+    openDetailId = null;
+    mineItems = [];
+    mineUi = null;
+    templates = {};
+    mineList.replaceChildren();
+    detailBody.replaceChildren();
+    detailCard.hidden = true;
+
+    tratarSeq++;
+    tratarDetailId = null;
+    clearTratarUrls();
+    tratar.items = [];
+    tratar.total = 0;
+    tratar.pagina = 1;
+    tratar.temMais = false;
+    tratarUi = null;
+    tratarList.replaceChildren();
+    tratarDetailBody.replaceChildren();
+    tratarDetail.hidden = true;
+  }
+
   function open() {
     previousFocus = document.activeElement;
     modalOpen = true;
     overlay.hidden = false;
 
-    refreshGeo();
+    // Leitura de localização sob demanda: só agora, ao abrir o formulário.
+    refreshGeo(true);
 
     trackEvent('modal_open', {
       connection_state: conn,
@@ -4110,6 +4310,12 @@
     }
 
     prefillNick();
+
+    // Os campos foram descartados ao fechar; reconstrói a partir de respostas e anexos mantidos.
+    if (definition) renderFields();
+
+    // Reconstrói a aba atual (listas de Minhas solicitações / Tratativa são recarregadas).
+    applyView();
 
     if (conn === 'ativo') {
       // Já conectado em segundo plano: só garante o poll e atualiza as novidades agora.
@@ -4142,6 +4348,7 @@
     cooldownTick = null;
     stopPoll();
     // O poll de alterações continua com o modal fechado: é ele que gera as notificações.
+    releaseModalMemory();
     previousFocus?.focus();
 
     trackEvent('modal_closed');
@@ -4299,20 +4506,29 @@
     updateBusy();
 
     if (document.hidden) {
+      // Último envio de telemetria antes de a aba ficar oculta; depois nada é enviado até voltar.
       flushTelemetry();
       // O poll de alterações segue (mais espaçado); só o poll de confirmação de e-mail para.
       stopPoll();
       return;
     }
 
-    // Aba voltou ao foco: recupera o que passou enquanto estava oculta.
+    // Aba voltou ao foco: aplica o que foi adiado enquanto estava oculta.
+    if (uiDirty) {
+      uiDirty = false;
+      updateTabBadge();
+      markUnreadRows();
+    }
+
+    if (telemetryQueue.length) scheduleTelemetryFlush();
+
     if (conn === 'pendente' && modalOpen) startPoll();
 
     if (conn === 'ativo') {
       startAlertPoll();
       checkAlerts().catch(() => {});
       refreshTratarResumo().catch(() => {});
-    } else if (token && conn === 'erro') {
+    } else if (token && (conn === 'erro' || conn === 'carregando')) {
       autoAttempts = 0;
       autoConnect();
     }
@@ -4320,7 +4536,9 @@
 
   // Voltou a internet: reconecta/verifica na hora, sem esperar o próximo ciclo.
   window.addEventListener('online', () => {
-    if (!token) return;
+    if (!token || document.hidden) return;
+
+    alertFailures = 0;
 
     if (conn === 'ativo') {
       checkAlerts().catch(() => {});
@@ -4373,6 +4591,7 @@
       modalOpen: !overlay.hidden,
       alertPoll: alertPollRunning,
       alertLeader: Boolean(alertLeaderRelease),
+      alertFailures,
       autoConnectAttempts: autoAttempts,
       geo: geoCache
     };
@@ -4405,6 +4624,7 @@
 
   // Reconecta em segundo plano se este navegador já foi conectado antes. Não depende do SDK
   // do WME nem do modal: a conexão e as notificações ficam ativas desde o carregamento.
+  // Com a aba oculta, a tentativa espera a aba voltar ao foco (handler de visibilidade).
   if (token) autoConnect();
   else setConn('registro');
 
@@ -4430,17 +4650,21 @@
       await sdk.Events.once({ eventName: 'wme-ready' });
     }
 
-    context = collect();
-    summary.textContent = summarize();
+    // Contexto e localização são lidos sob demanda (ao abrir o formulário), não na carga.
+    // Se a janela já foi aberta antes de o SDK ficar pronto, captura agora.
+    if (modalOpen) {
+      context = collect();
+      summary.textContent = summarize();
+      refreshGeo(true);
+    }
+
     prefillNick();
-    refreshGeo();
 
     sdk.Events.on({
       eventName: 'wme-selection-changed',
       eventHandler: () => {
+        // Sem leitura de localização aqui: ela só acontece ao abrir o formulário ou ao enviar telemetria.
         const count = selection().length;
-
-        refreshGeo();
 
         fabLabel.textContent = 'Formulário de solicitações BR' + (count ? ' (' + count + ')' : '');
 
