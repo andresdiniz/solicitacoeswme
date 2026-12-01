@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Formulário de solicitações BR
 // @namespace    https://github.com/andresdiniz/ToolboxWaze
-// @version      4.2.5.26
+// @version      4.2.5.27
 // @description  Solicitações ao ToolboxWaze direto do WME: conexão por e-mail, contexto SDK, formulários da API, anexos, rascunhos, histórico com links, verificação de duplicatas, acompanhamento e notificações de alterações.
 // @author       Andres Diniz
 // @homepageURL  https://github.com/andresdiniz/ToolboxWaze
@@ -32,7 +32,7 @@
 
   if (window.top !== window.self) return;
 
-  const VERSION = '4.2.5.26';
+  const VERSION = '4.2.5.27';
   const BASE = 'https://wazetoolbox.acheireviews.com.br';
   const API = BASE + '/api/wme';
   const PREFIX = '[Comunidade BR]';
@@ -66,6 +66,8 @@
 
   // Atraso (debounce) das buscas de texto e cache da verificação de duplicatas.
   const SEARCH_DEBOUNCE_MS = 300;
+  // Quantos itens das listas (Minhas solicitações e Tratativa) entram no DOM por vez.
+  const RENDER_BATCH = 20;
   const DUPLICATE_CACHE_MS = 60000;
 
   // Armazenamento persistente enxuto.
@@ -343,6 +345,12 @@
     changelog: {
       mode: 'bell',
       loader: async () => [{
+        version: '4.2.5.27',
+        date: '2026-12-01',
+        changes: {
+          'pt-BR': '<p>Listas mais fluidas: Minhas solicitações e Tratativa mostram 20 itens por vez, com “Mostrar mais”, e só desenham no DOM o que foi pedido, mesmo com centenas de solicitações no histórico.</p>'
+        }
+      }, {
         version: '4.2.5.26',
         date: '2026-12-01',
         changes: {
@@ -3222,7 +3230,7 @@
     const query = new URLSearchParams({
       status: tratar.status,
       pagina: String(page),
-      limite: '25',
+      limite: String(RENDER_BATCH),
       ordem: ['abertas', 'pendente'].includes(tratar.status) ? 'antigas' : 'recentes'
     });
 
@@ -3239,7 +3247,7 @@
       tratar.total = Number(data.total) || 0;
       tratar.pagina = Number(data.pagina) || page;
       tratar.temMais = data.temMais === true;
-      drawTratar();
+      drawTratar(append ? (data.itens || []) : null);
     } catch (error) {
       if (seq !== tratarSeq || !tratarUi) return;
 
@@ -3248,12 +3256,87 @@
     }
   }
 
-  function drawTratar() {
+  const TRATAR_COLUMNS = ['ID', 'Solicitação', 'Solicitante', 'Status', 'Data', 'Ações'];
+
+  function buildTratarRow(item) {
+    const row = el('tr', null, null);
+
+    row.dataset.id = String(item.id);
+
+    el('td', '#' + item.id, row);
+    el('td', item.formulario || item.tipoLabel || 'Solicitação', row);
+    el('td', item.solicitante?.usuario || item.solicitante?.nome || '—', row);
+    el('span', item.statusLabel || item.status || '—', el('td', null, row), 'mine-status ' + statusClassOf(item));
+    el('td', fmtDateTime(item.criadaEm), row);
+
+    const actions = el('td', null, row, 'actions');
+    const open = el('button', 'Tratar', actions, 'primary');
+
+    open.type = 'button';
+    open.setAttribute('aria-label', 'Tratar solicitação #' + item.id);
+    open.onclick = () => openTratar(item.id);
+
+    const url = requestUrl(item);
+
+    if (url) {
+      const link = el('a', 'Abrir', actions);
+
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+    }
+
+    Array.from(row.children).forEach((cell, index) => { cell.dataset.label = TRATAR_COLUMNS[index]; });
+
+    return row;
+  }
+
+  function updateTratarMore() {
+    if (!tratarUi) return;
+
+    if (!tratar.temMais) {
+      tratarUi.more?.remove();
+      tratarUi.more = null;
+      return;
+    }
+
+    if (!tratarUi.more) {
+      const more = el('button', null, tratarUi.host, 'chip');
+
+      more.type = 'button';
+      more.style.margin = '12px 18px';
+      more.onclick = () => fetchTratar(true);
+      tratarUi.more = more;
+    }
+
+    const remaining = Math.max(0, tratar.total - tratar.items.length);
+
+    tratarUi.more.textContent = remaining > 0 ? 'Mostrar mais (' + remaining + ' restantes)' : 'Mostrar mais';
+  }
+
+  // Sem argumento: desenha a lista do zero. Com `added`: só acrescenta as linhas novas
+  // (página seguinte do servidor) sem reconstruir as que já estão na tela.
+  function drawTratar(added = null) {
     if (!tratarUi) return;
 
     const host = tratarUi.host;
 
+    if (added && tratarUi.tbody?.isConnected) {
+      const fragment = document.createDocumentFragment();
+
+      for (const item of added) fragment.append(buildTratarRow(item));
+
+      tratarUi.tbody.append(fragment);
+      tratarUi.caption.textContent = 'Tratativa · ' + tratar.items.length + ' de ' + tratar.total;
+      updateTratarMore();
+
+      return;
+    }
+
     host.replaceChildren();
+    tratarUi.tbody = null;
+    tratarUi.caption = null;
+    tratarUi.more = null;
 
     if (!tratar.items.length) {
       el(
@@ -3271,52 +3354,21 @@
     caption.textContent = 'Tratativa · ' + tratar.items.length + ' de ' + tratar.total;
 
     const headRow = el('tr', null, el('thead', null, table));
-    const columns = ['ID', 'Solicitação', 'Solicitante', 'Status', 'Data', 'Ações'];
 
-    columns.forEach(label => {
+    TRATAR_COLUMNS.forEach(label => {
       el('th', label, headRow).scope = 'col';
     });
 
     const tbody = el('tbody', null, table);
+    const fragment = document.createDocumentFragment();
 
-    for (const item of tratar.items) {
-      const row = el('tr', null, tbody);
+    for (const item of tratar.items) fragment.append(buildTratarRow(item));
 
-      row.dataset.id = String(item.id);
+    tbody.append(fragment);
 
-      el('td', '#' + item.id, row);
-      el('td', item.formulario || item.tipoLabel || 'Solicitação', row);
-      el('td', item.solicitante?.usuario || item.solicitante?.nome || '—', row);
-      el('span', item.statusLabel || item.status || '—', el('td', null, row), 'mine-status ' + statusClassOf(item));
-      el('td', fmtDateTime(item.criadaEm), row);
-
-      const actions = el('td', null, row, 'actions');
-      const open = el('button', 'Tratar', actions, 'primary');
-
-      open.type = 'button';
-      open.setAttribute('aria-label', 'Tratar solicitação #' + item.id);
-      open.onclick = () => openTratar(item.id);
-
-      const url = requestUrl(item);
-
-      if (url) {
-        const link = el('a', 'Abrir', actions);
-
-        link.href = url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-      }
-
-      Array.from(row.children).forEach((cell, index) => { cell.dataset.label = columns[index]; });
-    }
-
-    if (tratar.temMais) {
-      const more = el('button', 'Carregar mais', host, 'chip');
-
-      more.type = 'button';
-      more.style.margin = '12px 18px';
-      more.onclick = () => fetchTratar(true);
-    }
+    tratarUi.tbody = tbody;
+    tratarUi.caption = caption;
+    updateTratarMore();
   }
 
   function startTratar() {
@@ -3887,6 +3939,60 @@
     updateChips();
   }
 
+  const MINE_COLUMNS = ['ID', 'Tipo de solicitação', 'Status', 'Data', 'Ações'];
+
+  function buildMineRow(item) {
+    const url = requestUrl(item);
+    const row = el('tr', null, null);
+    const isNew = Object.hasOwn(unread, String(item.id));
+
+    row.dataset.id = String(item.id);
+    row.classList.toggle('has-news', isNew);
+
+    el('td', '#' + item.id, row);
+    el('td', item.formulario || item.tipoLabel || 'Solicitação', row);
+
+    const statusCell = el('td', null, row);
+    const statusText = item.statusLabel || item.status || '';
+
+    el('span', statusText || '—', statusCell, 'mine-status ' + statusClassOf(item));
+
+    if (isNew) el('span', 'Novo', statusCell, 'news-pill');
+
+    const date = new Date(item.criadaEm);
+
+    el('td', Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString(), row);
+
+    const actions = el('td', null, row, 'actions');
+    const details = el('button', 'Detalhes', actions);
+
+    details.onclick = () => showStatus(item.id);
+
+    if (url) {
+      const link = el('a', 'Abrir', actions);
+
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.title = 'Abrir solicitação #' + item.id + ' no ToolboxWaze';
+      link.addEventListener('click', () => { markRead(item.id).catch(() => {}); });
+    }
+
+    if (templates[String(item.id)]) {
+      const reuse = el('button', 'Usar como modelo', actions);
+
+      reuse.title = 'Abrir um formulário novo com as respostas desta solicitação';
+      reuse.onclick = () => useTemplate(item.id);
+    }
+
+    Array.from(row.children).forEach((cell, index) => { cell.dataset.label = MINE_COLUMNS[index]; });
+    details.setAttribute('aria-label', 'Ver detalhes da solicitação #' + item.id);
+
+    return row;
+  }
+
+  // Filtra a lista inteira, mas só coloca no DOM RENDER_BATCH linhas por vez;
+  // "Mostrar mais" acrescenta o próximo lote sem reconstruir o que já está na tela.
   function drawMine() {
     if (!mineUi) return;
 
@@ -3914,68 +4020,52 @@
 
     const table = el('table', null, mineUi.host, 'table');
     const caption = el('caption', null, table);
-
-    caption.textContent = 'Minhas solicitações · ' + (
-      rows.length === mineItems.length ? rows.length + ' na lista' : rows.length + ' de ' + mineItems.length
-    );
-
     const thead = el('thead', null, table);
     const headRow = el('tr', null, thead);
-    const columns = ['ID', 'Tipo de solicitação', 'Status', 'Data', 'Ações'];
 
-    columns.forEach(label => {
+    MINE_COLUMNS.forEach(label => {
       el('th', label, headRow).scope = 'col';
     });
 
     const tbody = el('tbody', null, table);
+    let rendered = 0;
+    let more = null;
 
-    for (const item of rows) {
-      const url = requestUrl(item);
-      const row = el('tr', null, tbody);
-      const isNew = Object.hasOwn(unread, String(item.id));
+    const updateCaption = () => {
+      caption.textContent = 'Minhas solicitações · ' + (
+        rendered < rows.length
+          ? 'mostrando ' + rendered + ' de ' + rows.length
+          : rows.length === mineItems.length ? rows.length + ' na lista' : rows.length + ' de ' + mineItems.length
+      );
+    };
 
-      row.dataset.id = String(item.id);
-      row.classList.toggle('has-news', isNew);
+    const renderBatch = () => {
+      const end = Math.min(rows.length, rendered + RENDER_BATCH);
+      const fragment = document.createDocumentFragment();
 
-      el('td', '#' + item.id, row);
-      el('td', item.formulario || item.tipoLabel || 'Solicitação', row);
+      for (const item of rows.slice(rendered, end)) fragment.append(buildMineRow(item));
 
-      const statusCell = el('td', null, row);
-      const statusText = item.statusLabel || item.status || '';
+      tbody.append(fragment);
+      rendered = end;
+      updateCaption();
 
-      el('span', statusText || '—', statusCell, 'mine-status ' + statusClassOf(item));
-
-      if (isNew) el('span', 'Novo', statusCell, 'news-pill');
-
-      const date = new Date(item.criadaEm);
-
-      el('td', Number.isNaN(date.getTime()) ? '—' : date.toLocaleDateString(), row);
-
-      const actions = el('td', null, row, 'actions');
-      const details = el('button', 'Detalhes', actions);
-
-      details.onclick = () => showStatus(item.id);
-
-      if (url) {
-        const link = el('a', 'Abrir', actions);
-
-        link.href = url;
-        link.target = '_blank';
-        link.rel = 'noopener noreferrer';
-        link.title = 'Abrir solicitação #' + item.id + ' no ToolboxWaze';
-        link.addEventListener('click', () => { markRead(item.id).catch(() => {}); });
+      if (rendered >= rows.length) {
+        more?.remove();
+        more = null;
+        return;
       }
 
-      if (templates[String(item.id)]) {
-        const reuse = el('button', 'Usar como modelo', actions);
-
-        reuse.title = 'Abrir um formulário novo com as respostas desta solicitação';
-        reuse.onclick = () => useTemplate(item.id);
+      if (!more) {
+        more = el('button', null, mineUi.host, 'chip');
+        more.type = 'button';
+        more.style.margin = '12px 18px';
+        more.onclick = renderBatch;
       }
 
-      Array.from(row.children).forEach((cell, index) => { cell.dataset.label = columns[index]; });
-      details.setAttribute('aria-label', 'Ver detalhes da solicitação #' + item.id);
-    }
+      more.textContent = 'Mostrar mais (' + (rows.length - rendered) + ' restantes)';
+    };
+
+    renderBatch();
   }
 
   async function renderMine() {
